@@ -1,6 +1,6 @@
 'use client'
 export const dynamic = 'force-dynamic'
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 
 // ─── STORE GLOBAL DE ESCANEOS (persiste aunque el componente se desmonte) ─────
 type ScanState = { status:'loading'|'done'|'error'; items?:any[]; msg?:string; nombre:string; truncated?:boolean; incluyeIva?:boolean|null }
@@ -18,7 +18,7 @@ import {
   getMateriales, getProveedores, createProveedor, updateProveedor, deleteProveedor,
   createMaterial, updateMaterial, deleteMaterial, bulkUpsertClientes, bulkUpsertMateriales,
   getListaCompras, getHojasRuta, marcarAtrasados, subscribeToEstados,
-  getListaPrecios, saveListaPrecios, getPreciosActivos,
+  getListaPrecios, saveListaPrecios, getPreciosActivos, normalizarDesc,
   getEmpresa, updateEmpresa, getVendedores, crearVendedor, eliminarVendedor,
   registrarActividad, getActividad, type Actividad,
   getClientes, createCliente, updateCliente, deleteCliente, getSaldoCliente, registrarCCMov,
@@ -31,6 +31,8 @@ import {
   type ItemListaCompras, type ItemHojaRuta, type ListaPrecios, type ListaPreciosItem,
   type EmpresaConfig, type Cliente, type Vendedor, type Comprobante, type ComprobanteItem, type TipoComprobante, type CajaMov
 } from '@/lib/supabase'
+import { prepararCandidatos, matchMaterial, buscarMateriales, type MatPrep } from '@/lib/matchMaterial'
+import { parseListaTexto, partirTexto } from '@/lib/parseListaTexto'
 
 // ─── CONSTANTES ───────────────────────────────────────────────────────────────
 const C = {
@@ -956,27 +958,41 @@ function ComprasView({pedidos,materiales,proveedores,onRefresh}:
 }
 
 // ─── PEGAR LISTA DE PRECIOS ───────────────────────────────────────────────────
-function PasteListaPrecios({materiales,onDone}:{materiales:any[];onDone:(items:any[])=>void}) {
+function PasteListaPrecios({onDone}:{onDone:(items:any[],incluyeIva:boolean|null)=>void|Promise<void>}) {
   const [text,setText]=useState('')
   const [loading,setLoading]=useState(false)
+  const [progreso,setProgreso]=useState('')
   const [err,setErr]=useState('')
 
   const handleParse=async()=>{
     if(!text.trim()) return
     setLoading(true); setErr('')
     try {
-      const fd=new FormData()
-      const blob=new Blob([text],{type:'text/plain'})
-      fd.append('archivo',blob,'lista.txt')
-      fd.append('materiales',JSON.stringify(materiales.map((m:any)=>({id:m.id,nombre:m.nombre,unidad:m.unidad}))))
-      const res=await fetch('/api/parse-lista-precios',{method:'POST',body:fd})
-      const raw=await res.text()
-      let data:any
-      try{data=JSON.parse(raw)}catch{throw new Error(raw.substring(0,200))}
-      if(!res.ok) throw new Error(data.error||'Error')
-      onDone(data.items||[])
+      // 1) Formato regular (código, descripción, unidad, precios): se lee localmente, sin IA ni tokens
+      const local=parseListaTexto(text)
+      if(local){ await onDone(local.items, local.incluyeIva); setText(''); return }
+      // 2) Si no, se manda al modelo en tandas chicas para no pasar el límite de 60 s por pedido
+      const tandas=partirTexto(text,60)
+      let items:any[]=[]; let iva:boolean|null=null
+      for(let i=0;i<tandas.length;i++){
+        setProgreso(`Procesando ${i+1}/${tandas.length}…`)
+        const fd=new FormData()
+        fd.append('archivo',new Blob([tandas[i]],{type:'text/plain'}),'lista.txt')
+        const res=await fetch('/api/parse-lista-precios',{method:'POST',body:fd})
+        const raw=await res.text()
+        let data:any
+        try{data=JSON.parse(raw)}catch{throw new Error(`Tanda ${i+1}/${tandas.length}: ${raw.substring(0,200)}`)}
+        if(!res.ok){
+          if(i>0&&/No se pudieron extraer/i.test(data.error||'')) continue   // tanda sin productos (títulos, pies de página)
+          throw new Error(`Tanda ${i+1}/${tandas.length}: ${data.error||'Error'}`)
+        }
+        items=mergeItems(items,data.items||[])
+        if(iva===null&&data.incluyeIva!=null) iva=data.incluyeIva
+      }
+      if(!items.length) throw new Error('No se pudieron extraer productos del texto')
+      await onDone(items, iva)
       setText('')
-    } catch(e:any){setErr(e.message)} finally{setLoading(false)}
+    } catch(e:any){setErr(e.message)} finally{setLoading(false);setProgreso('')}
   }
 
   return <div style={{display:'flex',flexDirection:'column',gap:8}}>
@@ -987,15 +1003,40 @@ function PasteListaPrecios({materiales,onDone}:{materiales:any[];onDone:(items:a
         outline:'none',fontFamily:'inherit'}} />
     {err&&<div style={{color:C.red,fontSize:11}}>{err}</div>}
     {text.trim()&&<Btn onClick={handleParse} disabled={loading} variant="secondary">
-      {loading?'⏳ Procesando...':'🔍 Identificar productos'}
+      {loading?`⏳ ${progreso||'Procesando...'}`:'🔍 Identificar productos'}
     </Btn>}
   </div>
 }
 
 function mergeItems(existing:any[], newItems:any[]):any[] {
-  const seen=new Set(existing.map((i:any)=>i.descripcion_original?.toLowerCase().trim()))
-  const fresh=newItems.filter((i:any)=>!seen.has(i.descripcion_original?.toLowerCase().trim()))
+  const key=(i:any)=>`${i.descripcion_original?.toLowerCase().trim()}|${i.precio}`
+  const seen=new Set(existing.map(key))
+  const fresh=newItems.filter((i:any)=>!seen.has(key(i)))
   return [...existing,...fresh]
+}
+
+// Selector de material con búsqueda (reemplaza un <select> con miles de opciones por fila)
+function MaterialPicker({desc,nombre,cands,onChange}:{desc:string;nombre?:string;cands:MatPrep[];onChange:(id:string|null)=>void}) {
+  const [open,setOpen]=useState(false)
+  const [q,setQ]=useState('')
+  const res=useMemo(()=>open?buscarMateriales(q||desc,cands,8):[],[open,q,desc,cands])
+  return <div style={{position:'relative'}}>
+    <button onClick={()=>{setOpen(o=>!o);setQ('')}} style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,
+      padding:'4px 8px',color:C.text,fontSize:11,cursor:'pointer'}}>{nombre?'✏️ Cambiar':'🔗 Enlazar'}</button>
+    {open&&<div style={{position:'absolute',right:0,top:'100%',zIndex:30,width:300,background:C.surface,
+      border:`1px solid ${C.border}`,borderRadius:8,padding:6,boxShadow:'0 6px 20px #0008'}}>
+      <input autoFocus value={q} onChange={e=>setQ(e.target.value)} placeholder="Buscar material…"
+        style={{width:'100%',boxSizing:'border-box',background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,
+          padding:'6px 8px',color:C.text,fontSize:12,outline:'none',marginBottom:4}}/>
+      {res.map(m=><div key={m.id} onClick={()=>{onChange(m.id);setOpen(false)}}
+        style={{padding:'6px 8px',fontSize:12,color:C.text,cursor:'pointer',borderRadius:5}}
+        onMouseEnter={e=>(e.currentTarget.style.background=C.surfaceAlt)}
+        onMouseLeave={e=>(e.currentTarget.style.background='transparent')}>{m.nombre}</div>)}
+      {!res.length&&<div style={{padding:'6px 8px',fontSize:11,color:C.textMuted}}>Sin resultados</div>}
+      <div onClick={()=>{onChange(null);setOpen(false)}} style={{padding:'6px 8px',fontSize:11,color:C.accent,cursor:'pointer',borderTop:`1px solid ${C.border}`,marginTop:4}}>
+        Dejar sin enlazar</div>
+    </div>}
+  </div>
 }
 
 // ─── PROVEEDOR DETAIL MODAL ───────────────────────────────────────────────────
@@ -1021,6 +1062,48 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
   const [msg,setMsg]=useState<{text:string;ok:boolean}|null>(null)
   const set=(k:string,v:string)=>setForm(f=>({...f,[k]:v}))
   const scans=useScanStore()
+
+  // Candidatos de enlace: materiales de este proveedor o sin proveedor (nunca de otro proveedor)
+  const candidatos=useMemo(()=>prepararCandidatos(
+    materiales.filter((m:any)=>!m.proveedor_id||m.proveedor_id===proveedor.id)),[materiales,proveedor.id])
+  const matPorId=useMemo(()=>new Map<string,any>(materiales.map((m:any)=>[m.id,m])),[materiales])
+
+  // Completa cada ítem con: enlace ya guardado → coincidencia exacta de medidas → nada (queda "Sin enlazar").
+  // IVA: solo se asume si el archivo lo declaró; si no, queda sin definir y hay que elegirlo antes de guardar.
+  // No pisa lo que el usuario ya eligió.
+  const prepararItems=useCallback(async(items:any[],incluyeIvaDetectado:boolean|null)=>{
+    const guardados=new Map<string,string>()
+    try{
+      const prev=await getListaPrecios(proveedor.id)
+      ;(prev?.lista_precios_items||[]).forEach(it=>{ if(it.material_id) guardados.set(normalizarDesc(it.descripcion_original),it.material_id) })
+    }catch{}
+    const ivaInicial=incluyeIvaDetectado===true?0:incluyeIvaDetectado===false?0.21:undefined
+    return items.map(it=>{
+      let mid=it.material_id||guardados.get(normalizarDesc(it.descripcion_original))||null
+      if(!mid) mid=matchMaterial(it.descripcion_original,candidatos,proveedor.id)?.id||null
+      return {...it,material_id:mid,iva:it.iva!==undefined?it.iva:ivaInicial}
+    })
+  },[proveedor.id,candidatos])
+
+  const precioFinal=(it:any)=>Math.round((parseFloat(String(it.precio))||0)*(1+(it.iva||0))*100)/100
+
+  // Controles antes de guardar: IVA sin definir, cambios masivos de ~21% (IVA duplicado/faltante), saltos > 30%
+  const analisis=useMemo(()=>{
+    if(!parsedItems?.length) return null
+    const ratios:number[]=[]; let grandes=0; let sinIva=0; let sinEnlazar=0
+    for(const it of parsedItems){
+      if(!it.material_id) sinEnlazar++
+      if(it.iva===undefined){ sinIva++; continue }
+      const act=Number(matPorId.get(it.material_id)?.precio_ref||0)
+      const fin=precioFinal(it)
+      if(act>0&&fin>0){ ratios.push(fin/act); if(Math.abs(fin/act-1)>0.3) grandes++ }
+    }
+    ratios.sort((a,b)=>a-b)
+    const med=ratios.length?ratios[Math.floor(ratios.length/2)]:1
+    const alerta=med>=1.18&&med<=1.24?'La mayoría de los precios sube cerca de 21%: puede que se esté sumando IVA a precios que ya lo incluían.'
+      :med>=0.80&&med<=0.85?'La mayoría de los precios baja cerca de 17%: puede que falte sumar el IVA.':null
+    return {sinIva,grandes,alerta,sinEnlazar}
+  },[parsedItems,matPorId])
 
   // Al montar: verificar si hay un escaneo en progreso o completado para este proveedor
   useEffect(()=>{
@@ -1092,7 +1175,6 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
   const fetchChunk=useCallback(async(file:File, opts:{continueAfter?:string;desdePagina?:number})=>{
     const fd=new FormData()
     fd.append('archivo',file)
-    fd.append('materiales',JSON.stringify(materiales.map(m=>({id:m.id,nombre:m.nombre,unidad:m.unidad}))))
     if(opts.continueAfter) fd.append('continueAfter',opts.continueAfter)
     if(opts.desdePagina!=null) fd.append('desdePagina',String(opts.desdePagina))
     const res=await fetch('/api/parse-lista-precios',{method:'POST',body:fd})
@@ -1101,7 +1183,7 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
     try{data=JSON.parse(text)}catch{throw new Error(`Error del servidor: ${text.substring(0,200)}`)}
     if(!res.ok) throw new Error(data.error||'Error')
     return data
-  },[materiales])
+  },[])
 
   // Procesa el archivo completo: recorre páginas automáticamente si es un PDF largo
   const doFetch=useCallback((file:File, existingItems?:any[], continueAfter?:string)=>{
@@ -1144,12 +1226,13 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
         break // terminado
       }
 
-      setScan(proveedor.id,{status:'done',items:acumulados,
+      const listos=await prepararItems(acumulados,ivaDetectado)
+      setScan(proveedor.id,{status:'done',items:listos,
         nombre:proveedor.nombre,truncated:false,
         incluyeIva: ivaDetectado,
-        msg:` · ✅ ${acumulados.length} productos en total`})
+        msg:` · ✅ ${listos.length} productos en total`})
     })().catch((e:any)=>setScan(proveedor.id,{status:'error',msg:e.message,nombre:proveedor.nombre}))
-  },[proveedor.id,fetchChunk])
+  },[proveedor.id,fetchChunk,prepararItems])
 
   const handleArchivo=useCallback((file:File)=>{
     setScanning(true); setParsedItems(null); setMsg(null)
@@ -1165,20 +1248,25 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
 
   const handleSaveLista=async()=>{
     if(!parsedItems?.length) return
+    if(analisis?.sinIva){ setMsg({text:'Indicá si los precios incluyen IVA antes de guardar',ok:false}); return }
+    if((analisis?.alerta||analisis?.grandes)&&!confirm(
+      `${analisis.alerta?analisis.alerta+'\n\n':''}${analisis.grandes?`${analisis.grandes} productos cambian más de 30% respecto del precio actual.\n\n`:''}¿Guardar igual?`)) return
     setSaving(true); setMsg(null)
     try {
       const nombre=`Lista ${new Date().toLocaleDateString('es-AR')}`
-      // incluyeIva: null = no detectado → tratar como sin IVA por defecto (igual que la lista histórica)
-      const listaConIva = incluyeIva === true
-      await saveListaPrecios(proveedor.id,nombre,parsedItems.map(i=>({
+      // Los precios van finales (con IVA) y se guardan en costo y precio_ref a la vez
+      const {resumen}=await saveListaPrecios(proveedor.id,nombre,parsedItems.map(i=>({
         material_id:i.material_id||null,
         descripcion_original:i.descripcion_original,
-        precio:parseFloat(String(i.precio))||0,
+        precio:precioFinal(i),
         unidad:i.unidad||undefined
-      })), listaConIva)
+      })), true)
       const l=await getListaPrecios(proveedor.id); setLista(l)
       setParsedItems(null); onRefresh()
-      setMsg({text:'Lista de precios guardada y precios actualizados',ok:true})
+      const partes=[`${resumen.preciosAplicados} precios actualizados`]
+      if(resumen.sinEnlazar) partes.push(`${resumen.sinEnlazar} sin enlazar (no se actualizaron)`)
+      if(resumen.errores.length) partes.push(`${resumen.errores.length} errores: ${resumen.errores[0]}`)
+      setMsg({text:`Lista guardada · ${partes.join(' · ')}`,ok:resumen.errores.length===0})
     } catch(e:any){setMsg({text:e.message,ok:false})} finally{setSaving(false)}
   }
 
@@ -1262,7 +1350,10 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
         <div style={{color:C.textMuted,fontSize:11,fontWeight:700,letterSpacing:0.5,marginBottom:6,textAlign:'center'}}>
           — O PEGÁ EL TEXTO DIRECTO —
         </div>
-        <PasteListaPrecios materiales={materiales} onDone={(items)=>{setParsedItems(items);setMsg({text:`${items.length} productos extraídos · Revisá y guardá`,ok:true})}} />
+        <PasteListaPrecios onDone={async(items,iva)=>{
+          const listos=await prepararItems(items,iva)
+          setParsedItems(listos)
+          setMsg({text:`${listos.length} productos extraídos · Revisá y guardá`,ok:true})}} />
       </div>}
 
       {/* Previsualización de ítems parseados */}
@@ -1273,22 +1364,30 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
             {parsedItems.length} PRODUCTOS EXTRAÍDOS
           </div>
           <div style={{display:'flex',gap:6,alignItems:'center',flexWrap:'wrap'}}>
-            <span style={{color:C.textMuted,fontSize:11}}>Aplicar IVA a todos:</span>
-            {[{label:'Sin IVA',val:0},{label:'10.5%',val:0.105},{label:'21%',val:0.21}].map(o=>
-              <button key={o.val} onClick={()=>setParsedItems(items=>items!.map(it=>({...it,iva:o.val})))}
-                style={{background:C.surfaceAlt,border:`1px solid ${C.border}`,borderRadius:5,
-                  padding:'3px 8px',fontSize:11,color:C.text,cursor:'pointer',fontWeight:600}}>
+            <span style={{color:C.textMuted,fontSize:11}}>Los precios de la lista:</span>
+            {[{label:'Ya incluyen IVA',val:0},{label:'No incluyen IVA (+21%)',val:0.21},{label:'+10,5%',val:0.105}].map(o=>{
+              const activo=parsedItems.every(it=>it.iva===o.val)
+              return <button key={o.val} onClick={()=>setParsedItems(items=>items!.map(it=>({...it,iva:o.val})))}
+                style={{background:activo?C.accent:C.surfaceAlt,border:`1px solid ${activo?C.accent:C.border}`,borderRadius:5,
+                  padding:'3px 8px',fontSize:11,color:activo?'#000':C.text,cursor:'pointer',fontWeight:600}}>
                 {o.label}
-              </button>
-            )}
+              </button>})}
           </div>
         </div>
+        {analisis?.sinIva?<div style={{background:C.redDim,border:`1px solid ${C.red}60`,color:C.red,borderRadius:7,padding:'8px 12px',fontSize:12,fontWeight:600}}>
+          ⚠️ No se pudo detectar si los precios incluyen IVA ({analisis.sinIva} productos sin definir). Elegí una opción arriba antes de guardar.</div>:null}
+        {analisis?.alerta?<div style={{background:C.accentDim,border:`1px solid ${C.accent}60`,color:C.accent,borderRadius:7,padding:'8px 12px',fontSize:12,fontWeight:600}}>
+          ⚠️ {analisis.alerta}</div>:null}
+        {analisis&&<div style={{color:C.textMuted,fontSize:11}}>
+          {analisis.sinEnlazar>0?`${analisis.sinEnlazar} sin enlazar (no actualizarán ningún precio)`:'Todos los productos están enlazados'}
+          {analisis.grandes>0?` · ${analisis.grandes} con cambio mayor a 30%`:''}</div>}
 
         <div style={{maxHeight:300,overflowY:'auto',display:'flex',flexDirection:'column',gap:6}}>
           {parsedItems.map((item,i)=>{
-            const iva=item.iva??0
-            const precioBase=parseFloat(item.precio)||0
-            const precioConIva=precioBase*(1+iva)
+            const iva=item.iva
+            const precioConIva=precioFinal(item)
+            const actual=Number(matPorId.get(item.material_id)?.precio_ref||0)
+            const varPct=iva!==undefined&&actual>0?(precioConIva/actual-1)*100:null
             return <div key={i} style={{
               background:C.surfaceAlt,borderRadius:7,padding:'9px 12px',
               borderLeft:`3px solid ${item.material_id?C.green:C.accent}`}}>
@@ -1306,26 +1405,27 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
                     style={{width:80,background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,
                       padding:'4px 8px',color:C.accent,fontSize:13,fontWeight:700,outline:'none',textAlign:'right'}} />
                   {/* Selector IVA */}
-                  <select value={iva}
-                    onChange={e=>setParsedItems(items=>items!.map((it,j)=>j===i?{...it,iva:parseFloat(e.target.value)}:it))}
-                    style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,
-                      padding:'4px 6px',color:iva>0?C.blue:C.textMuted,fontSize:11,outline:'none'}}>
-                    <option value={0}>Sin IVA</option>
-                    <option value={0.105}>+10.5%</option>
+                  <select value={iva===undefined?'':iva}
+                    onChange={e=>setParsedItems(items=>items!.map((it,j)=>j===i?{...it,iva:e.target.value===''?undefined:parseFloat(e.target.value)}:it))}
+                    style={{background:C.bg,border:`1px solid ${iva===undefined?C.red:C.border}`,borderRadius:6,
+                      padding:'4px 6px',color:iva?C.blue:C.textMuted,fontSize:11,outline:'none'}}>
+                    <option value="" disabled>¿IVA?</option>
+                    <option value={0}>Ya c/IVA</option>
+                    <option value={0.105}>+10,5%</option>
                     <option value={0.21}>+21%</option>
                   </select>
-                  {/* Precio final */}
-                  {iva>0&&<div style={{color:C.blue,fontWeight:700,fontSize:12,fontFamily:"'Space Mono',monospace",minWidth:60,textAlign:'right'}}>
-                    ={precioConIva.toLocaleString('es-AR',{maximumFractionDigits:2})}
+                  {/* Precio final que se guarda + variación contra el precio actual */}
+                  {iva!==undefined&&<div style={{textAlign:'right',minWidth:84}}>
+                    <div style={{color:C.blue,fontWeight:700,fontSize:12,fontFamily:"'Space Mono',monospace"}}>
+                      ={precioConIva.toLocaleString('es-AR',{maximumFractionDigits:2})}</div>
+                    {varPct!==null&&<div style={{fontSize:10,color:Math.abs(varPct)>30?C.red:C.textMuted}}>
+                      antes {actual.toLocaleString('es-AR',{maximumFractionDigits:2})} ({varPct>=0?'+':''}{varPct.toFixed(1)}%)</div>}
                   </div>}
                   {/* Material */}
-                  <select value={item.material_id||''}
-                    onChange={e=>setParsedItems(items=>items!.map((it,j)=>j===i?{...it,material_id:e.target.value||null}:it))}
-                    style={{background:C.bg,border:`1px solid ${C.border}`,borderRadius:6,
-                      padding:'4px 6px',color:C.text,fontSize:11,outline:'none',maxWidth:120}}>
-                    <option value="">Sin enlazar</option>
-                    {materiales.map(m=><option key={m.id} value={m.id}>{m.nombre}</option>)}
-                  </select>
+                  <MaterialPicker desc={item.descripcion_original}
+                    nombre={item.material_id?matPorId.get(item.material_id)?.nombre:undefined}
+                    cands={candidatos}
+                    onChange={(id)=>setParsedItems(items=>items!.map((it,j)=>j===i?{...it,material_id:id}:it))}/>
                 </div>
               </div>
             </div>
@@ -2400,6 +2500,8 @@ function CajaView({clientes,onRefresh}:{clientes:Cliente[];onRefresh:()=>void}){
         <input ref={fileRef} type="file" accept="image/*" capture="environment" style={{display:'none'}} onChange={e=>e.target.files?.[0]&&escanear(e.target.files[0])}/>
         <Btn onClick={()=>fileRef.current?.click()} variant="secondary" disabled={scanning}>{scanning?'⏳':'📷'} Escanear</Btn>
         <Btn onClick={()=>abrirNuevo()}>+ Movimiento</Btn>
+        <a href="/caja" style={{display:'inline-flex',alignItems:'center',gap:6,padding:'8px 14px',borderRadius:8,background:'#1A1D27',border:'1px solid #2A2F45',color:'#F5A623',fontSize:13,fontWeight:600,textDecoration:'none',cursor:'pointer'}}
+          title="Módulo Caja y Pedidos (vista mobile)">📦 Pedidos</a>
       </div>
     </div>
     {scanMsg&&<div style={{color:C.red,fontSize:12,marginBottom:10}}>{scanMsg}</div>}

@@ -31,7 +31,7 @@ export const maxDuration = 60
 
 
 // Formato CSV compacto: ~20 tokens/fila vs ~100 tokens/fila en JSON → cabe 4x más ítems
-const PROMPT_TEMPLATE = (matsStr: string, continueAfter?: string) => `Analizá este archivo. Es una lista de precios de un proveedor de materiales de construcción.
+const PROMPT_TEMPLATE = (continueAfter?: string) => `Analizá este archivo. Es una lista de precios de un proveedor de materiales de construcción.
 
 ${continueAfter
   ? `IMPORTANTE: Ya extraje los primeros ítems hasta "${continueAfter}". Extraé ÚNICAMENTE los productos que vienen DESPUÉS de ese ítem. No repitas los anteriores.`
@@ -49,22 +49,7 @@ Reglas para los precios:
 - Solo el número, sin $ (ej: 5122.50)
 - Si hay precio con y sin IVA, poné el precio CON IVA
 - Ignorá títulos de sección, subtotales y encabezados
-
-MATERIALES DISPONIBLES (referencia):
-[${matsStr}]`
-
-// Mapear material_id desde descripción usando similitud básica
-function matchMaterial(desc: string, mats: Array<{ id: string; nombre: string }>) {
-  const d = desc.toLowerCase()
-  let best = { id: null as string | null, score: 0 }
-  for (const m of mats) {
-    const words = m.nombre.toLowerCase().split(/\s+/)
-    const matches = words.filter(w => w.length > 3 && d.includes(w)).length
-    const score = matches / words.length
-    if (score > 0.5 && score > best.score) best = { id: m.id, score }
-  }
-  return best.id
-}
+- Copiá la descripción completa, con medidas, largos y marca, tal cual figura en la lista`
 
 /** Parsea precios en formato argentino (5.122,50) o internacional (5,122.50) */
 function parseArgPrice(raw: string): number {
@@ -85,9 +70,11 @@ function parseArgPrice(raw: string): number {
     return parseFloat(s.replace(',', '.'))
   } else {
     // Solo puntos o ninguno
-    // Si hay un solo punto y los dígitos después son exactamente 3, es miles: 5.122 → 5122
     const parts = s.split('.')
-    if (parts.length === 2 && parts[1].length === 3) return parseFloat(parts.join(''))
+    // Varios puntos: todos son separadores de miles (12.345.678)
+    if (parts.length > 2) return parseFloat(parts.join(''))
+    // Un solo punto con exactamente 3 dígitos después: miles (5.122 → 5122), salvo 0.500
+    if (parts.length === 2 && parts[1].length === 3 && parts[0] !== '0') return parseFloat(parts.join(''))
     return parseFloat(s)
   }
 }
@@ -100,13 +87,9 @@ export async function POST(req: NextRequest) {
   try {
     const formData = await req.formData()
     const archivo = formData.get('archivo') as File | null
-    const materialesJson = formData.get('materiales') as string | null
 
     if (!archivo) return NextResponse.json({ error: 'No se recibió archivo' }, { status: 400 })
 
-    const mats: Array<{ id: string; nombre: string; unidad: string }> =
-      materialesJson ? JSON.parse(materialesJson) : []
-    const matsStr = mats.map(m => `${m.nombre}|${m.id}`).join(', ')
     const continueAfter = (formData.get('continueAfter') as string | null) || undefined
     const desdePagina = parseInt((formData.get('desdePagina') as string | null) || '0', 10)
 
@@ -124,7 +107,7 @@ export async function POST(req: NextRequest) {
         const csv = XLSX.utils.sheet_to_csv(ws, { blankrows: false })
         if (csv.trim()) lines.push(`=== ${name} ===\n${csv}`)
       })
-      content = [{ type: 'text', text: `${PROMPT_TEMPLATE(matsStr, continueAfter)}\n\nCONTENIDO:\n${lines.join('\n\n')}` }]
+      content = [{ type: 'text', text: `${PROMPT_TEMPLATE(continueAfter)}\n\nCONTENIDO:\n${lines.join('\n\n')}` }]
 
     } else if (ext === 'pdf') {
       // PDF → siempre visión nativa, de a pocas páginas para no exceder el límite de
@@ -134,12 +117,12 @@ export async function POST(req: NextRequest) {
       pagina = { desde: desdePagina, hasta: fin, total, hayMas: fin < total }
       content = [
         { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: base64 } } as any,
-        { type: 'text', text: PROMPT_TEMPLATE(matsStr) }
+        { type: 'text', text: PROMPT_TEMPLATE() }
       ]
 
     } else if (['txt', 'text'].includes(ext)) {
       const text = new TextDecoder().decode(bytes)
-      content = [{ type: 'text', text: `${PROMPT_TEMPLATE(matsStr, continueAfter)}\n\nCONTENIDO:\n${text.substring(0, 60000)}` }]
+      content = [{ type: 'text', text: `${PROMPT_TEMPLATE(continueAfter)}\n\nCONTENIDO:\n${text.substring(0, 60000)}` }]
 
     } else {
       const base64 = Buffer.from(bytes).toString('base64')
@@ -147,7 +130,7 @@ export async function POST(req: NextRequest) {
         'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp'
       content = [
         { type: 'image', source: { type: 'base64', media_type: mediaType, data: base64 } },
-        { type: 'text', text: PROMPT_TEMPLATE(matsStr, continueAfter) }
+        { type: 'text', text: PROMPT_TEMPLATE(continueAfter) }
       ]
     }
 
@@ -192,14 +175,7 @@ export async function POST(req: NextRequest) {
 
       if (!desc || isNaN(precio) || precio <= 0) continue
 
-      const material_id = matchMaterial(desc, mats)
-      items.push({
-        descripcion_original: desc,
-        precio,
-        unidad,
-        material_id,
-        confianza: material_id ? 'media' : 'baja'
-      })
+      items.push({ descripcion_original: desc, precio, unidad })
     }
 
     // nextPage: si es un PDF paginado y hay más páginas, indicar desde dónde seguir

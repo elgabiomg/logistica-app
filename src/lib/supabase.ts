@@ -235,94 +235,96 @@ export const getListaPrecios = async (proveedorId: string): Promise<ListaPrecios
 // Ignora mayúsculas, acentos, espacios, puntuación y el sufijo " (+IVA xx%)".
 // Así "Cemento Loma Negra X 25kg" y "Cemento Loma Negra x 25 Kg" coinciden.
 const RE_ACENTOS = /[̀-ͯ]/g
-const normalizarDesc = (s: string): string =>
+// Conserva "." y "/" para no confundir 1.5 con 15 ni 1/2 con 12.
+export const normalizarDesc = (s: string): string =>
   s.toLowerCase()
     .normalize('NFD').replace(RE_ACENTOS, '')            // quitar acentos
-    .replace(/\(\+?iva[^)]*\)/gi, '')                    // quitar "(+IVA xx%)"
-    .replace(/[^a-z0-9]/g, '')                           // dejar solo letras y números
+    .replace(/\(\s*\+?\s*iva[^)]*\)/gi, '')              // quitar "(+IVA xx%)"
+    .replace(/[º°ª]/g, '')
+    .replace(/(\d),(\d)/g, '$1.$2')
+    .replace(/[^a-z0-9./]/g, '')                         // dejar letras, números, "." y "/"
 
+export interface ResumenGuardado {
+  preciosAplicados: number; itemsNuevos: number; sinEnlazar: number; errores: string[]
+}
+
+// Corre las operaciones de a N en paralelo y junta los errores (no los pierde en silencio).
+const enLotes = async (tareas: Array<() => PromiseLike<{ error: any }>>, n = 20): Promise<string[]> => {
+  const errores: string[] = []
+  for (let i = 0; i < tareas.length; i += n) {
+    const res = await Promise.all(tareas.slice(i, i + n).map(t => t()))
+    res.forEach(r => { if (r.error) errores.push(r.error.message || String(r.error)) })
+  }
+  return errores
+}
+
+// Los precios de `items` ya deben venir finales (con IVA): es lo que se guarda en la base.
+// Escribe `costo` y `precio_ref` juntos, porque lista de compras (costo) y comprobantes
+// (precio_ref) leen campos distintos y no pueden quedar desfasados.
 export const saveListaPrecios = async (
   proveedorId: string,
   nombre: string,
   items: Array<{ material_id?: string | null; descripcion_original: string; precio: number; unidad?: string }>,
   incluyeIva: boolean = true
-): Promise<ListaPrecios> => {
-  // Si los precios de la lista son sin IVA, agregar IVA 21% para que precio_ref siempre sea con IVA
+): Promise<{ lista: ListaPrecios; resumen: ResumenGuardado }> => {
   const conIva = (p: number) => incluyeIva ? p : Math.round(p * 1.21 * 100) / 100
-  items = items.map(i => ({ ...i, precio: conIva(i.precio) }))
+  items = items.map(i => ({ ...i, precio: conIva(i.precio) })).filter(i => i.precio > 0)
   const c = getClient()
+  const errores: string[] = []
+  const aplicar = new Map<string, number>()          // material_id → precio final (el último gana)
+  let sinEnlazar = 0
+  let itemsNuevos = 0
 
-  // ¿Ya existe una lista activa para este proveedor?
   const existente = await getListaPrecios(proveedorId)
+  let lista: ListaPrecios
+  let nuevos: typeof items = items
 
   if (existente) {
-    // ── MODO ACTUALIZACIÓN: hacer match por producto, actualizar solo precios ──
-    const existentes = existente.lista_precios_items || []
-    const porDesc = new Map(existentes.map(it => [normalizarDesc(it.descripcion_original), it]))
-
-    const nuevos: typeof items = []
-
+    // ── MODO ACTUALIZACIÓN: match por descripción normalizada, solo se actualizan precios ──
+    lista = existente
+    const porDesc = new Map((existente.lista_precios_items || []).map(it => [normalizarDesc(it.descripcion_original), it]))
+    const tareas: Array<() => PromiseLike<{ error: any }>> = []
+    nuevos = []
     for (const item of items) {
-      const key = normalizarDesc(item.descripcion_original)
-      const match = porDesc.get(key)
+      const match = porDesc.get(normalizarDesc(item.descripcion_original))
+      // El enlace elegido/aprobado en la vista previa manda; si no hay, se conserva el guardado.
+      const materialFinal = item.material_id || match?.material_id || null
+      if (materialFinal) aplicar.set(materialFinal, item.precio); else sinEnlazar++
       if (match) {
-        // Producto existente → actualizar precio (y descripción por si cambió el IVA),
-        // preservando el enlace a material que el usuario ya configuró
-        const materialFinal = match.material_id || item.material_id || null
-        await c.from('lista_precios_items')
-          .update({
-            precio: item.precio,
-            descripcion_original: item.descripcion_original,
-            material_id: materialFinal,
-            unidad: item.unidad ?? match.unidad
-          })
-          .eq('id', match.id)
-        // Actualizar precio_ref del material enlazado
-        if (materialFinal) {
-          await c.from('materiales').update({ precio_ref: item.precio }).eq('id', materialFinal)
-        }
+        tareas.push(() => c.from('lista_precios_items').update({
+          precio: item.precio, descripcion_original: item.descripcion_original,
+          material_id: materialFinal, unidad: item.unidad ?? match.unidad
+        }).eq('id', match.id))
       } else {
-        nuevos.push(item)
+        nuevos.push({ ...item, material_id: materialFinal })
       }
     }
-
-    // Insertar solo los productos genuinamente nuevos
-    if (nuevos.length) {
-      await c.from('lista_precios_items')
-        .insert(nuevos.map(i => ({
-          material_id: i.material_id || null,
-          descripcion_original: i.descripcion_original,
-          precio: i.precio,
-          unidad: i.unidad,
-          lista_id: existente.id
-        })))
-      for (const i of nuevos) {
-        if (i.material_id) {
-          await c.from('materiales').update({ precio_ref: i.precio }).eq('id', i.material_id)
-        }
-      }
-    }
-
-    // Actualizar fecha/nombre de la lista
-    await c.from('listas_precios').update({ nombre }).eq('id', existente.id)
-    return existente
-  }
-
-  // ── PRIMERA CARGA: crear la lista desde cero ──
-  const { data: lista, error: e1 } = await c.from('listas_precios')
-    .insert({ proveedor_id: proveedorId, nombre }).select().single()
-  if (e1) throw e1
-  if (items.length) {
-    const { error: e2 } = await c.from('lista_precios_items')
-      .insert(items.map(i => ({ ...i, material_id: i.material_id || null, lista_id: lista.id })))
-    if (e2) throw e2
-  }
-  for (const item of items) {
-    if (item.material_id) {
-      await c.from('materiales').update({ precio_ref: item.precio }).eq('id', item.material_id)
+    errores.push(...await enLotes(tareas))
+    const { error } = await c.from('listas_precios').update({ nombre }).eq('id', existente.id)
+    if (error) errores.push(error.message)
+  } else {
+    // ── PRIMERA CARGA ──
+    const { data, error } = await c.from('listas_precios').insert({ proveedor_id: proveedorId, nombre }).select().single()
+    if (error) throw error
+    lista = data as ListaPrecios
+    for (const item of items) {
+      if (item.material_id) aplicar.set(item.material_id, item.precio); else sinEnlazar++
     }
   }
-  return lista as ListaPrecios
+
+  for (let i = 0; i < nuevos.length; i += 200) {
+    const lote = nuevos.slice(i, i + 200).map(n => ({
+      material_id: n.material_id || null, descripcion_original: n.descripcion_original,
+      precio: n.precio, unidad: n.unidad, lista_id: lista.id
+    }))
+    const { error } = await c.from('lista_precios_items').insert(lote)
+    if (error) errores.push(error.message); else itemsNuevos += lote.length
+  }
+
+  errores.push(...await enLotes(Array.from(aplicar.entries()).map(([id, precio]) => () =>
+    c.from('materiales').update({ precio_ref: precio, costo: precio }).eq('id', id))))
+
+  return { lista, resumen: { preciosAplicados: aplicar.size, itemsNuevos, sinEnlazar, errores } }
 }
 
 export const getPreciosActivos = async (): Promise<Array<{
@@ -893,4 +895,142 @@ export const updateCajaMov = async (id: string, updates: Partial<CajaMov>) => {
 export const deleteCajaMov = async (id: string) => {
   const { error } = await getClient().from('caja_movimientos').delete().eq('id', id)
   if (error) throw error
+}
+
+// ── Cierres del día ──
+export interface CierreDia {
+  id: string; fecha: string
+  saldo_apertura: number; total_ingresos: number; total_egresos: number; saldo_cierre: number
+  notas?: string; cerrado_at: string; created_at: string
+}
+
+export const getCierreDia = async (fecha: string): Promise<CierreDia | null> => {
+  const { data, error } = await getClient().from('cierres_dia').select('*').eq('fecha', fecha).maybeSingle()
+  if (error) throw error
+  return data as CierreDia | null
+}
+
+export const createCierreDia = async (cierre: Omit<CierreDia, 'id' | 'created_at' | 'cerrado_at'>) => {
+  const { data, error } = await getClient()
+    .from('cierres_dia').upsert(cierre, { onConflict: 'fecha' }).select().single()
+  if (error) throw error
+  return data as CierreDia
+}
+
+export const getUltimoCierre = async (): Promise<CierreDia | null> => {
+  const { data, error } = await getClient()
+    .from('cierres_dia').select('*').order('fecha', { ascending: false }).limit(1).maybeSingle()
+  if (error) throw error
+  return data as CierreDia | null
+}
+
+// ── Resumen del día para módulo Caja ──
+export const getResumenHoy = async () => {
+  const c = getClient()
+  const hoy = new Date().toISOString().slice(0, 10)
+  const [cajaHoyRes, pendientesRes, ultimoCierreRes] = await Promise.all([
+    c.from('caja_movimientos').select('tipo,monto,concepto,categoria,medio_pago,created_at,id').eq('fecha', hoy).order('created_at', { ascending: false }),
+    c.from('pedidos').select('id,cliente,total_estimado:pedido_items(precio_unitario,cantidad)').in('estado', ['pendiente', 'preparacion', 'urgente']),
+    c.from('cierres_dia').select('saldo_cierre,fecha').order('fecha', { ascending: false }).limit(1).maybeSingle(),
+  ])
+  const movHoy = (cajaHoyRes.data || []) as CajaMov[]
+  const ingresos = movHoy.filter(m => m.tipo === 'ingreso').reduce((s, m) => s + Number(m.monto), 0)
+  const egresos = movHoy.filter(m => m.tipo === 'egreso').reduce((s, m) => s + Number(m.monto), 0)
+  const saldoApertura = Number((ultimoCierreRes.data as any)?.saldo_cierre ?? 0)
+  return {
+    movHoy,
+    ingresos,
+    egresos,
+    saldoApertura,
+    saldoActual: saldoApertura + ingresos - egresos,
+    pedidosPendientes: (pendientesRes.data || []).length,
+    ultimoCierreFecha: (ultimoCierreRes.data as any)?.fecha ?? null,
+  }
+}
+
+// ── Pedidos pendientes de cobro ──
+export interface PedidoPorCobrar {
+  id: string; codigo: string; cliente: string; direccion?: string
+  estado: EstadoPedido; fecha_entrega?: string
+  total_estimado: number; saldo_cliente: number
+}
+
+export const getPedidosPorCobrar = async (): Promise<PedidoPorCobrar[]> => {
+  const c = getClient()
+  const { data, error } = await c
+    .from('pedidos')
+    .select('id, codigo, cliente, direccion, estado, fecha_entrega, pedido_items(cantidad, precio_unitario)')
+    .in('estado', ['pendiente', 'preparacion', 'urgente', 'entregado'])
+    .order('fecha_entrega', { ascending: true })
+  if (error) throw error
+  return ((data || []) as any[]).map(p => ({
+    id: p.id, codigo: p.codigo, cliente: p.cliente,
+    direccion: p.direccion, estado: p.estado, fecha_entrega: p.fecha_entrega,
+    total_estimado: (p.pedido_items || []).reduce(
+      (s: number, i: any) => s + Number(i.cantidad || 0) * Number(i.precio_unitario || 0), 0
+    ),
+    saldo_cliente: 0,
+  }))
+}
+
+// ── Pedido simplificado desde módulo Caja ──
+export const createPedidoCaja = async (p: {
+  cliente: string; telefono?: string; direccion?: string
+  fecha_entrega?: string; observaciones?: string
+  items: Array<{ material_id: string; cantidad: number; precio_unitario?: number }>
+}) => {
+  const c = getClient()
+  const { count } = await c.from('pedidos').select('*', { count: 'exact', head: true })
+  const codigo = `PED-${String((count || 0) + 1).padStart(3, '0')}`
+  const { data: nuevo, error: e1 } = await c.from('pedidos').insert({
+    codigo, cliente: p.cliente || 'Sin nombre',
+    direccion: p.direccion || null, zona: 'Sin zona',
+    fecha_entrega: p.fecha_entrega || null, hora_entrega: null,
+    observaciones: p.observaciones || null,
+  }).select().single()
+  if (e1) throw e1
+  if (p.items.length > 0) {
+    const { error: e2 } = await c.from('pedido_items').insert(
+      p.items.map(i => ({ pedido_id: nuevo.id, material_id: i.material_id, cantidad: i.cantidad, precio_unitario: i.precio_unitario }))
+    )
+    if (e2) throw e2
+  }
+  return nuevo
+}
+
+// ── Historial de movimientos paginado ──
+export const getHistorialCaja = async (opts: { desde?: string; hasta?: string; tipo?: string; limit?: number; offset?: number }) => {
+  let q = getClient().from('caja_movimientos').select('*', { count: 'exact' })
+    .order('fecha', { ascending: false }).order('created_at', { ascending: false })
+  if (opts.desde) q = q.gte('fecha', opts.desde)
+  if (opts.hasta) q = q.lte('fecha', opts.hasta)
+  if (opts.tipo && opts.tipo !== 'todos') q = q.eq('tipo', opts.tipo)
+  q = q.range(opts.offset ?? 0, (opts.offset ?? 0) + (opts.limit ?? 30) - 1)
+  const { data, error, count } = await q
+  if (error) throw error
+  return { data: (data || []) as CajaMov[], total: count ?? 0 }
+}
+
+// ── Resumen mensual para pantalla Resumen ──
+export const getResumenMes = async (año: number, mes: number) => {
+  const desde = `${año}-${String(mes).padStart(2, '0')}-01`
+  const hasta = new Date(año, mes, 0).toISOString().slice(0, 10)
+  const { data, error } = await getClient()
+    .from('caja_movimientos').select('tipo, monto, categoria, fecha, medio_pago')
+    .gte('fecha', desde).lte('fecha', hasta)
+  if (error) throw error
+  const movs = (data || []) as any[]
+  const ingresos = movs.filter(m => m.tipo === 'ingreso').reduce((s, m) => s + Number(m.monto), 0)
+  const egresos = movs.filter(m => m.tipo === 'egreso').reduce((s, m) => s + Number(m.monto), 0)
+  const porCategoria = movs.reduce((acc: Record<string, number>, m) => {
+    const k = m.categoria || 'Sin categoría'
+    acc[k] = (acc[k] || 0) + Number(m.monto)
+    return acc
+  }, {})
+  const porDia: Record<string, { ingresos: number; egresos: number }> = {}
+  movs.forEach(m => {
+    if (!porDia[m.fecha]) porDia[m.fecha] = { ingresos: 0, egresos: 0 }
+    porDia[m.fecha][m.tipo === 'ingreso' ? 'ingresos' : 'egresos'] += Number(m.monto)
+  })
+  return { ingresos, egresos, balance: ingresos - egresos, porCategoria, porDia, total: movs.length }
 }
