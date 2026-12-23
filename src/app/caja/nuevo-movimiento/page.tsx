@@ -1,6 +1,6 @@
 'use client'
 export const dynamic = 'force-dynamic'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { createCajaMov, CATEGORIAS_INGRESO, CATEGORIAS_EGRESO } from '@/lib/supabase'
 
@@ -25,7 +25,7 @@ function parseMonto(display: string): number {
   return parseInt(display.replace(/\D/g, '') || '0', 10)
 }
 
-export default function NuevoMovimiento() {
+function NuevoMovimientoForm() {
   const router = useRouter()
   const params = useSearchParams()
   const [tipo, setTipo] = useState<'ingreso' | 'egreso'>('ingreso')
@@ -240,4 +240,8 @@ export default function NuevoMovimiento() {
       </div>
     </div>
   )
+}
+
+export default function NuevoMovimiento() {
+  return <Suspense fallback={null}><NuevoMovimientoForm /></Suspense>
 }
