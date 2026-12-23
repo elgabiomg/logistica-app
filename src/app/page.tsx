@@ -958,7 +958,7 @@ function ComprasView({pedidos,materiales,proveedores,onRefresh}:
 }
 
 // ─── PEGAR LISTA DE PRECIOS ───────────────────────────────────────────────────
-function PasteListaPrecios({onDone}:{onDone:(items:any[],incluyeIva:boolean|null)=>void|Promise<void>}) {
+function PasteListaPrecios({onDone}:{onDone:(items:any[],incluyeIva:boolean|null,aviso?:string)=>void|Promise<void>}) {
   const [text,setText]=useState('')
   const [loading,setLoading]=useState(false)
   const [progreso,setProgreso]=useState('')
@@ -970,9 +970,13 @@ function PasteListaPrecios({onDone}:{onDone:(items:any[],incluyeIva:boolean|null
     try {
       // 1) Formato regular (código, descripción, unidad, precios): se lee localmente, sin IA ni tokens
       const local=parseListaTexto(text)
-      if(local){ await onDone(local.items, local.incluyeIva); setText(''); return }
+      if(local){
+        const aviso=local.omitidas.length
+          ?`⚠️ ${local.omitidas.length} líneas con precio no se pudieron leer y quedaron afuera (ej: "${local.omitidas[0].slice(0,70)}")`:''
+        await onDone(local.items, local.incluyeIva, aviso); setText(''); return
+      }
       // 2) Si no, se manda al modelo en tandas chicas para no pasar el límite de 60 s por pedido
-      const tandas=partirTexto(text,60)
+      const tandas=partirTexto(text)
       let items:any[]=[]; let iva:boolean|null=null
       for(let i=0;i<tandas.length;i++){
         setProgreso(`Procesando ${i+1}/${tandas.length}…`)
@@ -1350,10 +1354,10 @@ function ProveedorDetail({proveedor,materiales,onClose,onRefresh}:{
         <div style={{color:C.textMuted,fontSize:11,fontWeight:700,letterSpacing:0.5,marginBottom:6,textAlign:'center'}}>
           — O PEGÁ EL TEXTO DIRECTO —
         </div>
-        <PasteListaPrecios onDone={async(items,iva)=>{
+        <PasteListaPrecios onDone={async(items,iva,aviso)=>{
           const listos=await prepararItems(items,iva)
           setParsedItems(listos)
-          setMsg({text:`${listos.length} productos extraídos · Revisá y guardá`,ok:true})}} />
+          setMsg({text:`${listos.length} productos extraídos${aviso?` · ${aviso}`:''} · Revisá y guardá`,ok:true})}} />
       </div>}
 
       {/* Previsualización de ítems parseados */}

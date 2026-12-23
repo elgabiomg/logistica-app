@@ -16,8 +16,9 @@ export function detectarIva(texto: string): boolean | null {
   return con && !sin ? true : sin && !con ? false : null
 }
 
-export function parseListaTexto(texto: string): { items: ItemTexto[]; incluyeIva: boolean | null } | null {
+export function parseListaTexto(texto: string): { items: ItemTexto[]; incluyeIva: boolean | null; omitidas: string[] } | null {
   const items: ItemTexto[] = []
+  const omitidas: string[] = []
   let conPrecio = 0
   let dosColumnas = 0
   let ivaPorColumnas = false
@@ -27,7 +28,7 @@ export function parseListaTexto(texto: string): { items: ItemTexto[]; incluyeIva
     if (!linea) continue
     if (new RegExp(NUM).test(linea)) conPrecio++
     const m = RE_LINEA.exec(linea)
-    if (!m) continue
+    if (!m) { if (new RegExp(NUM).test(linea)) omitidas.push(linea); continue }
     let desc = m[1]
     let unidad: string | null = null
     if (m[2] && RE_UNIDAD.test(m[2])) unidad = m[2].toUpperCase()
@@ -40,22 +41,22 @@ export function parseListaTexto(texto: string): { items: ItemTexto[]; incluyeIva
       // Dos columnas: solo se acepta si son sin IVA / con IVA (21% o 10,5%); se toma la de con IVA
       const b = aNumero(m[4])
       const r = b / precio
-      if (!(Math.abs(r - 1.21) < 0.004 || Math.abs(r - 1.105) < 0.004)) return null
+      if (!(Math.abs(r - 1.21) < 0.004 || Math.abs(r - 1.105) < 0.004)) { omitidas.push(linea); continue }
       precio = b
       dosColumnas++
     }
-    if (!(precio > 0)) continue
+    if (!(precio > 0)) { omitidas.push(linea); continue }
     items.push({ descripcion_original: desc, precio, unidad })
   }
 
   ivaPorColumnas = dosColumnas > 0 && dosColumnas === items.length
-  // Para fiarse del formato tiene que explicar casi todas las líneas que traen un precio
-  if (items.length < 3 || items.length / Math.max(conPrecio, 1) < 0.9) return null
-  return { items, incluyeIva: ivaPorColumnas ? true : detectarIva(texto) }
+  // Para fiarse del formato tiene que explicar la mayoría de las líneas que traen un precio
+  if (items.length < 3 || items.length / Math.max(conPrecio, 1) < 0.6) return null
+  return { items, incluyeIva: ivaPorColumnas ? true : detectarIva(texto), omitidas }
 }
 
 // Parte el texto en tandas de N líneas para que cada pedido al modelo entre en el tiempo límite
-export function partirTexto(texto: string, lineasPorTanda = 60): string[] {
+export function partirTexto(texto: string, lineasPorTanda = 30): string[] {
   const lineas = texto.split(/\r?\n/).filter(l => l.trim())
   const tandas: string[] = []
   for (let i = 0; i < lineas.length; i += lineasPorTanda) tandas.push(lineas.slice(i, i + lineasPorTanda).join('\n'))
